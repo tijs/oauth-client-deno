@@ -24,87 +24,42 @@ export interface TokenResponse {
   sub?: string;
 }
 
-/**
- * Fetch tokens with DPoP authentication and automatic nonce retry.
- *
- * Handles DPoP nonce challenges by automatically retrying the request
- * with the nonce when the server returns a 400 status with DPoP-Nonce header.
- *
- * @param tokenUrl - Token endpoint URL
- * @param body - Request body as URLSearchParams
- * @param privateKey - DPoP private key for signing
- * @param publicKeyJWK - DPoP public key JWK
- * @param accessToken - Optional access token for ath claim
- * @param logger - Logger instance for debugging
- * @returns Promise resolving to token response
- * @throws {TokenExchangeError} When token request fails
- * @internal
- */
-async function fetchWithDPoPRetry(
-  tokenUrl: string,
+/** Send a form to the authorization server with a fresh proof and at most one nonce retry. */
+export async function fetchWithDPoPRetry(
+  url: string,
   body: URLSearchParams,
-  privateKey: CryptoKey,
-  publicKeyJWK: JsonWebKey,
-  accessToken: string | undefined,
-  logger: Logger,
+  keys: { privateKey: CryptoKey; publicKeyJWK: JsonWebKey },
   timeoutMs?: number,
 ): Promise<Response> {
-  // Check nonce cache for this origin
-  const cachedNonce = getCachedNonce(tokenUrl);
-
-  // Create initial DPoP proof (with cached nonce if available)
-  let dpopProof = await generateDPoPProof(
-    "POST",
-    tokenUrl,
-    privateKey,
-    publicKeyJWK,
-    accessToken,
-    cachedNonce,
-  );
-
-  logger.debug("Making token request with DPoP proof", { tokenUrl });
-
-  const fetchOptions = (dpop: string): RequestInit => {
-    const opts: RequestInit = {
+  const send = async (nonce: string | undefined) => {
+    const proof = await generateDPoPProof(
+      "POST",
+      url,
+      keys.privateKey,
+      keys.publicKeyJWK,
+      undefined,
+      nonce,
+    );
+    const response = await fetch(url, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "DPoP": dpop,
-      },
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "DPoP": proof },
       body,
-    };
-    if (timeoutMs) {
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(), timeoutMs);
-      opts.signal = controller.signal;
-    }
-    return opts;
+      redirect: "error",
+      ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    });
+    updateNonceCache(url, response);
+    return response;
   };
 
-  let response = await fetch(tokenUrl, fetchOptions(dpopProof));
-  updateNonceCache(tokenUrl, response);
-
-  // Handle DPoP nonce requirement - AT Protocol uses 400 status
-  if (!response.ok && response.status === 400) {
-    const nonce = response.headers.get("DPoP-Nonce");
-    if (nonce) {
-      logger.debug("Retrying token request with DPoP nonce", { nonce });
-
-      // Retry with nonce
-      dpopProof = await generateDPoPProof(
-        "POST",
-        tokenUrl,
-        privateKey,
-        publicKeyJWK,
-        accessToken,
-        nonce,
-      );
-
-      response = await fetch(tokenUrl, fetchOptions(dpopProof));
-      updateNonceCache(tokenUrl, response);
+  const response = await send(getCachedNonce(url));
+  const nonce = response.headers.get("DPoP-Nonce");
+  if (response.status === 400 && nonce) {
+    const error = await response.clone().json().catch(() => null);
+    if (error?.error === "use_dpop_nonce") {
+      await response.body?.cancel();
+      return await send(nonce);
     }
   }
-
   return response;
 }
 
@@ -162,10 +117,7 @@ export async function exchangeCodeForTokens(
   const response = await fetchWithDPoPRetry(
     tokenUrl,
     tokenBody,
-    dpopKeys.privateKey,
-    dpopKeys.publicKeyJWK,
-    undefined,
-    logger,
+    dpopKeys,
   );
 
   if (!response.ok) {
@@ -243,10 +195,7 @@ export async function refreshTokens(
     const response = await fetchWithDPoPRetry(
       tokenEndpoint,
       tokenBody,
-      privateKey,
-      publicKeyJWK,
-      undefined,
-      logger,
+      { privateKey, publicKeyJWK },
       timeoutMs,
     );
 

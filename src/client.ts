@@ -6,7 +6,7 @@
 import { isValidHandle } from "@atproto/syntax";
 import type { AuthorizeOptions, OAuthClientConfig, OAuthSession, OAuthStorage } from "./types.ts";
 import { Session, type SessionData } from "./session.ts";
-import { generateDPoPKeyPair } from "./dpop.ts";
+import { generateDPoPKeyPair, importPrivateKeyFromJWK } from "./dpop.ts";
 import {
   AuthorizationError,
   InvalidHandleError,
@@ -27,12 +27,22 @@ import {
 } from "./resolvers.ts";
 import { validateTokenResponse } from "./validation.ts";
 import { generateCodeChallenge, generateCodeVerifier } from "./pkce.ts";
-import { exchangeCodeForTokens, refreshTokens } from "./token-exchange.ts";
+import { exchangeCodeForTokens, fetchWithDPoPRetry, refreshTokens } from "./token-exchange.ts";
 import type { Logger } from "./logger.ts";
 import { NoOpLogger } from "./logger.ts";
 
 /** PKCE state TTL in seconds (10 minutes) */
 const PKCE_STATE_TTL = 600;
+
+interface PKCEState {
+  codeVerifier: string;
+  authServer: string;
+  issuer: string;
+  handle: string;
+  did: string;
+  pdsUrl: string;
+  dpop?: { privateKeyJWK: JsonWebKey; publicKeyJWK: JsonWebKey };
+}
 
 /**
  * AT Protocol OAuth client for Deno environments.
@@ -180,7 +190,7 @@ export class OAuthClient {
       let pdsUrl: string;
       let handle: string;
 
-      let issuer: string;
+      let oauthEndpoints: Awaited<ReturnType<typeof discoverOAuthEndpointsFromPDS>>;
 
       if (isAuthServerUrl) {
         // Authorization server URL provided directly — skip handle resolution
@@ -191,10 +201,12 @@ export class OAuthClient {
         this.logger.debug("Using authorization server URL directly", { authServer });
 
         // Discover OAuth endpoints to verify this is a valid auth server
-        const oauthEndpoints = await discoverOAuthEndpointsFromPDS(authServer);
+        oauthEndpoints = await discoverOAuthEndpointsFromPDS(authServer);
         authServer = this.extractAuthServer(oauthEndpoints.authorizationEndpoint);
-        issuer = oauthEndpoints.issuer;
-        this.logger.debug("OAuth endpoints discovered", { authServer, issuer });
+        this.logger.debug("OAuth endpoints discovered", {
+          authServer,
+          issuer: oauthEndpoints.issuer,
+        });
       } else {
         // Resolve handle to get user's PDS and DID
         handle = input;
@@ -206,10 +218,12 @@ export class OAuthClient {
         pdsUrl = resolved.pdsUrl;
 
         // Discover OAuth endpoints from the PDS
-        const oauthEndpoints = await discoverOAuthEndpointsFromPDS(pdsUrl);
+        oauthEndpoints = await discoverOAuthEndpointsFromPDS(pdsUrl);
         authServer = this.extractAuthServer(oauthEndpoints.authorizationEndpoint);
-        issuer = oauthEndpoints.issuer;
-        this.logger.debug("OAuth endpoints discovered", { authServer, issuer });
+        this.logger.debug("OAuth endpoints discovered", {
+          authServer,
+          issuer: oauthEndpoints.issuer,
+        });
       }
 
       // Generate PKCE parameters
@@ -217,21 +231,11 @@ export class OAuthClient {
       const codeChallenge = await generateCodeChallenge(codeVerifier);
       const state = options?.state ?? crypto.randomUUID();
 
-      // Store PKCE data for callback (includes issuer for verification)
-      await this.storage.set(`pkce:${state}`, {
-        codeVerifier,
-        authServer,
-        issuer,
-        handle,
-        did,
-        pdsUrl,
-      }, { ttl: PKCE_STATE_TTL });
-
-      this.logger.debug("PKCE state stored", { state });
-
-      // Pushed Authorization Request (PAR) - required by most AT Protocol servers
+      const dpopKeys = await generateDPoPKeyPair();
       const parUrl = await this.pushAuthorizationRequest(
-        authServer,
+        oauthEndpoints.parEndpoint ?? `${authServer}/oauth/par`,
+        oauthEndpoints.authorizationEndpoint,
+        dpopKeys,
         {
           codeChallenge,
           state,
@@ -240,6 +244,19 @@ export class OAuthClient {
           ...(options?.prompt ? { prompt: options.prompt } : {}),
         },
       );
+
+      await this.storage.set<PKCEState>(`pkce:${state}`, {
+        codeVerifier,
+        authServer,
+        issuer: oauthEndpoints.issuer,
+        handle,
+        did,
+        pdsUrl,
+        dpop: {
+          privateKeyJWK: dpopKeys.privateKeyJWK,
+          publicKeyJWK: dpopKeys.publicKeyJWK,
+        },
+      }, { ttl: PKCE_STATE_TTL });
 
       this.logger.info("Authorization URL created", { parUrl });
       return new URL(parUrl);
@@ -256,7 +273,7 @@ export class OAuthClient {
    * Handle OAuth callback and complete authorization code exchange.
    *
    * Processes the OAuth callback parameters, validates the state parameter,
-   * generates DPoP keys, and exchanges the authorization code for access/refresh
+   * restores the DPoP key, and exchanges the authorization code for access/refresh
    * tokens. Returns an authenticated session ready for API requests.
    *
    * @param params - OAuth callback parameters from redirect URL
@@ -308,14 +325,7 @@ export class OAuthClient {
     this.logger.info("Processing authorization callback", { state });
 
     // Retrieve PKCE data
-    const pkceData = await this.storage.get<{
-      codeVerifier: string;
-      authServer: string;
-      issuer: string;
-      handle: string;
-      did: string;
-      pdsUrl: string;
-    }>(`pkce:${state}`);
+    const pkceData = await this.storage.get<PKCEState>(`pkce:${state}`);
 
     if (!pkceData) {
       this.logger.error("Invalid or expired state parameter", { state });
@@ -334,9 +344,13 @@ export class OAuthClient {
     }
 
     try {
-      // Generate DPoP keys for token exchange
-      this.logger.debug("Generating DPoP keys");
-      const dpopKeys = await generateDPoPKeyPair();
+      // Older pending authorizations did not bind a key at PAR.
+      const dpopKeys = pkceData.dpop
+        ? {
+          ...pkceData.dpop,
+          privateKey: await importPrivateKeyFromJWK(pkceData.dpop.privateKeyJWK),
+        }
+        : await generateDPoPKeyPair();
 
       // Exchange authorization code for tokens
       const rawTokens = await exchangeCodeForTokens(
@@ -877,7 +891,9 @@ export class OAuthClient {
   }
 
   private async pushAuthorizationRequest(
-    authServer: string,
+    parEndpoint: string,
+    authorizationEndpoint: string,
+    dpopKeys: { privateKey: CryptoKey; publicKeyJWK: JsonWebKey },
     params: {
       codeChallenge: string;
       state: string;
@@ -902,15 +918,8 @@ export class OAuthClient {
       parParams.set("prompt", params.prompt);
     }
 
-    this.logger.debug("Sending Pushed Authorization Request", { authServer });
-
-    const response = await fetch(`${authServer}/oauth/par`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: parParams,
-    });
+    this.logger.debug("Sending Pushed Authorization Request", { parEndpoint });
+    const response = await fetchWithDPoPRetry(parEndpoint, parParams, dpopKeys);
 
     if (!response.ok) {
       const error = await response.text();
@@ -919,11 +928,9 @@ export class OAuthClient {
     }
 
     const result = await response.json();
-    const authParams = new URLSearchParams({
-      client_id: this.clientId,
-      request_uri: result.request_uri,
-    });
-
-    return `${authServer}/oauth/authorize?${authParams}`;
+    const authorizationUrl = new URL(authorizationEndpoint);
+    authorizationUrl.searchParams.set("client_id", this.clientId);
+    authorizationUrl.searchParams.set("request_uri", result.request_uri);
+    return authorizationUrl.toString();
   }
 }
