@@ -30,7 +30,7 @@
       "_build_npm.ts",
       "_build_import_map.json",
       "coverage/",
-      "test/",
+      "tests/",
       "*.test.ts",
       "*.bench.ts",
       ".gitignore"

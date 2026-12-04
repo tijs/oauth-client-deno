@@ -427,6 +427,7 @@ export async function discoverOAuthEndpointsFromAuthServer(
   issuer: string;
   authorizationEndpoint: string;
   tokenEndpoint: string;
+  parEndpoint?: string | undefined;
   revocationEndpoint?: string | undefined;
 }> {
   try {
@@ -447,6 +448,7 @@ export async function discoverOAuthEndpointsFromAuthServer(
       issuer: metadata.issuer,
       authorizationEndpoint: metadata.authorization_endpoint,
       tokenEndpoint: metadata.token_endpoint,
+      parEndpoint: metadata.pushed_authorization_request_endpoint,
       revocationEndpoint: metadata.revocation_endpoint,
     };
   } catch (error) {
@@ -477,6 +479,7 @@ export async function discoverOAuthEndpointsFromPDS(
   issuer: string;
   authorizationEndpoint: string;
   tokenEndpoint: string;
+  parEndpoint?: string | undefined;
   revocationEndpoint?: string | undefined;
 }> {
   try {
