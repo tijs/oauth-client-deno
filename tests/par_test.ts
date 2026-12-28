@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertNotEquals, assertRejects } from "@std/assert";
 import { compactVerify, importJWK } from "@panva/jose";
-import { CustomResolver, MemoryStorage, OAuthClient } from "../mod.ts";
+import { CustomResolver, MemoryStorage, OAuthClient, Session } from "../mod.ts";
 
 Deno.test("strict PAR binds the authorization code to the DPoP key", async () => {
   const cert = await Deno.readTextFile(new URL("fixtures/loopback-cert.pem", import.meta.url));
@@ -8,6 +8,7 @@ Deno.test("strict PAR binds the authorization code to the DPoP key", async () =>
   const did = "did:plc:abcdefghijklmnopqrstuvwx";
   const requestUri = "urn:ietf:params:oauth:request_uri:fixture";
   const proofs: Array<{ jwk: JsonWebKey; jti: string; nonce?: string }> = [];
+  let revoked = false;
   let parBody: URLSearchParams | undefined;
   let parError: string | undefined;
   const server = Deno.serve({
@@ -25,11 +26,12 @@ Deno.test("strict PAR binds the authorization code to the DPoP key", async () =>
       return Response.json({
         issuer: origin,
         authorization_endpoint: origin + "/oauth/authorize",
+        revocation_endpoint: origin + "/oauth/revoke",
         token_endpoint: origin + "/oauth/token",
         pushed_authorization_request_endpoint: origin + "/strict/par",
       });
     }
-    if (pathname !== "/strict/par" && pathname !== "/oauth/token") {
+    if (pathname !== "/strict/par" && pathname !== "/oauth/token" && pathname !== "/oauth/revoke") {
       return new Response(null, { status: 404 });
     }
 
@@ -81,6 +83,20 @@ Deno.test("strict PAR binds the authorization code to the DPoP key", async () =>
       });
     }
 
+    if (pathname === "/oauth/revoke") {
+      assertEquals(jwk, proofs[0]!.jwk);
+      assertEquals(body.get("token"), "fixture-refresh");
+      assertEquals(body.get("client_id"), "https://client.example/client-metadata.json");
+      if (claims.nonce !== "revoke-challenge") {
+        return Response.json({ error: "use_dpop_nonce" }, {
+          status: 400,
+          headers: { "DPoP-Nonce": "revoke-challenge" },
+        });
+      }
+      revoked = true;
+      return new Response(null);
+    }
+
     assertEquals(claims.nonce, "token-nonce");
     assertEquals(jwk, proofs[0]!.jwk);
     assertEquals(body.get("code"), "fixture-code");
@@ -92,6 +108,7 @@ Deno.test("strict PAR binds the authorization code to the DPoP key", async () =>
       parBody?.get("code_challenge"),
     );
     return Response.json({
+      refresh_token: "fixture-refresh",
       access_token: "fixture-token",
       token_type: "DPoP",
       scope: "atproto",
@@ -154,6 +171,14 @@ Deno.test("strict PAR binds the authorization code to the DPoP key", async () =>
       "invalid_request",
     );
     assertEquals(proofs.length, 6);
+
+    const client = new OAuthClient(config);
+    await client.store(did, Session.fromJSON(session.toJSON()));
+    await client.signOut(did, await client.restore(did));
+    assertEquals(await config.storage.get("session:" + did), null);
+    assert(revoked);
+    assertEquals(proofs.length, 8);
+    assertNotEquals(proofs[6]!.jti, proofs[7]!.jti);
   } finally {
     globalThis.fetch = fetch;
     transport.close();

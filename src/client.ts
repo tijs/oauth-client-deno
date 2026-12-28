@@ -716,8 +716,7 @@ export class OAuthClient {
    * Sign out a user session by revoking tokens and cleaning up storage.
    *
    * Attempts to revoke the refresh token at the OAuth server (best effort)
-   * and removes the session from local storage. This ensures proper cleanup
-   * and prevents token reuse.
+   * and removes the session from local storage even if revocation fails.
    *
    * @param sessionId - Session identifier to remove from storage
    * @param session - Session containing tokens to revoke
@@ -732,24 +731,28 @@ export class OAuthClient {
     this.logger.info("Signing out session", { sessionId, did: session.did });
 
     try {
-      // Try to revoke tokens (best effort)
+      if (!session.refreshToken) return;
       const oauthEndpoints = await discoverOAuthEndpointsFromPDS(session.pdsUrl);
       const revokeEndpoint = oauthEndpoints.revocationEndpoint;
 
       if (revokeEndpoint) {
         this.logger.debug("Revoking refresh token", { revokeEndpoint });
 
-        // Revoke refresh token
-        const response = await fetch(revokeEndpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({
+        // A server can return 200 without revoking a DPoP-bound token if the proof is missing.
+        const { dpopPrivateKeyJWK, dpopPublicKeyJWK } = session.toJSON();
+        const response = await fetchWithDPoPRetry(
+          revokeEndpoint,
+          new URLSearchParams({
             token: session.refreshToken,
             client_id: this.clientId,
           }),
-        });
+          {
+            privateKey: await importPrivateKeyFromJWK(dpopPrivateKeyJWK),
+            publicKeyJWK: dpopPublicKeyJWK,
+          },
+          this.refreshTimeout,
+        );
+        await response.body?.cancel();
 
         if (!response.ok) {
           this.logger.warn("Token revocation failed", {
